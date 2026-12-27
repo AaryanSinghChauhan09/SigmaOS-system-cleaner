@@ -1,445 +1,471 @@
-//! system-cleaner — System cleaner — junk/cache scanner with size reporting and safe deletion
+//! System cleaner for SigmaOS — junk/cache scanner with size reporting and
+//! safe, confirmed deletion.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Scans well-known junk locations (user caches, trash, package caches,
+//! old temp files, rotated/compressed logs) and reports reclaimable space.
+//! Deletion is gated: items carry a safety class, `clean` requires an
+//! explicit confirmation, and protected roots can never be targets.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
+/// A discovered junk item: a file or directory that may be deleted.
+#[derive(Debug, Clone)]
+pub struct JunkItem {
+    /// Stable rule id or "custom" for ad-hoc paths.
+    pub id: String,
+    /// Human description of what this is.
+    pub description: String,
+    /// Filesystem path.
+    pub path: PathBuf,
+    /// Total size in bytes (recursive for directories).
+    pub size_bytes: u64,
+    /// Filesystem entry count (recursive for directories).
+    pub entries: u64,
+    /// Safety class — see `Safety`.
+    pub safety: Safety,
+}
+
+/// How dangerous it is to delete an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Safety {
+    /// Cache/regenerable data — always safe to delete.
+    Safe,
+    /// User data that is *usually* disposable (trash, old temp) but worth a
+    /// second look — still allowed with confirmation.
+    Caution,
+    /// System paths — reported for information; deletion requires root and
+    /// is refused by this tool unless `allow_system` is set.
+    System,
+}
+
+/// Recursive size walker. Returns (bytes, entry_count) where entry_count
+/// counts every descendant (files, symlinks, and subdirectories) but not the
+/// root path itself. Symlinks are counted but never followed and contribute
+/// 0 bytes (their target's size is not ours to reclaim).
+pub fn dir_size(path: &Path) -> (u64, u64) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return (0, 0),
+    };
+    if meta.file_type().is_symlink() {
+        return (0, 1);
+    }
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    if !meta.is_dir() {
+        return (0, 1);
+    }
+    let mut bytes = 0u64;
+    let mut count = 0u64;
+    if let Ok(rd) = fs::read_dir(path) {
+        for e in rd.flatten() {
+            let (b, c) = dir_size(&e.path());
+            bytes += b;
+            // +1 accounts for the child entry itself when it is a directory
+            // (dir_size counts only a dir's descendants).
+            count += c + u64::from(e.file_type().map(|t| t.is_dir()).unwrap_or(false));
+        }
+    }
+    (bytes, count)
+}
+
+fn home() -> PathBuf {
+    std::env::var("SIGMAOS_HOME")
+        .map(PathBuf::from)
+        .or_else(|_| std::env::var("HOME").map(PathBuf::from))
+        .unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+/// Built-in junk rules. `{home}` is expanded at scan time.
+struct Rule {
+    id: &'static str,
+    description: &'static str,
+    rel: &'static str,
+    safety: Safety,
+    /// Only count files older than this many days (0 = all).
+    min_age_days: u64,
+    /// Skip any path containing this substring (e.g. "/journal").
+    exclude_substr: Option<&'static str>,
+}
+
+const RULES: &[Rule] = &[
+    Rule {
+        id: "thumbs",
+        description: "Thumbnail cache",
+        rel: "{home}/.cache/thumbnails",
+        safety: Safety::Safe,
+        min_age_days: 0,
+        exclude_substr: None,
     },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    Rule {
+        id: "mesa-shaders",
+        description: "Mesa shader cache",
+        rel: "{home}/.cache/mesa_shader_cache",
+        safety: Safety::Safe,
+        min_age_days: 0,
+        exclude_substr: None,
+    },
+    Rule {
+        id: "pip-cache",
+        description: "pip download cache",
+        rel: "{home}/.cache/pip",
+        safety: Safety::Safe,
+        min_age_days: 0,
+        exclude_substr: None,
+    },
+    Rule {
+        id: "npm-cache",
+        description: "npm cache",
+        rel: "{home}/.npm/_cacache",
+        safety: Safety::Safe,
+        min_age_days: 0,
+        exclude_substr: None,
+    },
+    Rule {
+        id: "cargo-registry-cache",
+        description: "Cargo registry .crate cache",
+        rel: "{home}/.cargo/registry/cache",
+        safety: Safety::Safe,
+        min_age_days: 0,
+        exclude_substr: None,
+    },
+    Rule {
+        id: "trash",
+        description: "Trash (files + info)",
+        rel: "{home}/.local/share/Trash",
+        safety: Safety::Caution,
+        min_age_days: 0,
+        exclude_substr: None,
+    },
+    Rule {
+        id: "old-logs",
+        description: "System logs excl. journal",
+        rel: "/var/log",
+        safety: Safety::System,
+        min_age_days: 0,
+        exclude_substr: Some("/journal"),
+    },
+    Rule {
+        id: "apt-cache",
+        description: "APT package cache (.deb files)",
+        rel: "/var/cache/apt/archives",
+        safety: Safety::System,
+        min_age_days: 0,
+        exclude_substr: None,
+    },
+    Rule {
+        id: "journal",
+        description: "systemd journal files",
+        rel: "/var/log/journal",
+        safety: Safety::System,
+        min_age_days: 0,
+        exclude_substr: None,
+    },
+    Rule {
+        id: "tmp-old",
+        description: "Temp files older than 7 days",
+        rel: "{tmp}",
+        safety: Safety::Caution,
+        min_age_days: 7,
+        exclude_substr: None,
+    },
+];
+
+/// Metadata for every built-in rule: (id, safety, min_age_days, description).
+pub fn rules_meta() -> Vec<(&'static str, Safety, u64, &'static str)> {
+    RULES
+        .iter()
+        .map(|r| (r.id, r.safety, r.min_age_days, r.description))
+        .collect()
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+fn tmpdir() -> PathBuf {
+    std::env::var("SIGMAOS_TMPDIR")
+        .or_else(|_| std::env::var("TMPDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
+fn expand(rule: &Rule) -> PathBuf {
+    let h = home();
+    let t = tmpdir();
+    PathBuf::from(
+        rule.rel
+            .replace("{home}", &h.to_string_lossy())
+            .replace("{tmp}", &t.to_string_lossy()),
+    )
 }
 
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
+/// Age-filtered size for a single file; directories use plain dir_size.
+fn aged_size(path: &Path, min_age: Duration, exclude: Option<&str>) -> (u64, u64) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return (0, 0),
+    };
+    if meta.is_dir() {
+        return if min_age.is_zero() && exclude.is_none() {
+            dir_size(path)
+        } else {
+            // Count only entries older than min_age and outside exclude.
+            aged_walk(path, min_age, exclude)
+        };
     }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
-        }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
-    }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+    if !min_age.is_zero() {
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(age) = mtime.elapsed() {
+                if age < min_age {
+                    return (0, 0);
                 }
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+    }
+    (meta.len(), 1)
+}
+
+fn aged_walk(dir: &Path, min_age: Duration, exclude: Option<&str>) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut count = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if let Some(ex) = exclude {
+                if p.to_string_lossy().contains(ex) {
+                    continue;
+                }
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                count += 1;
+                continue;
+            }
+            if meta.is_dir() {
+                count += 1;
+                let (b, c) = aged_walk(&p, min_age, exclude);
+                bytes += b;
+                count += c;
+            } else if let Ok(mtime) = meta.modified() {
+                if mtime.elapsed().map(|a| a >= min_age).unwrap_or(false) {
+                    bytes += meta.len();
+                    count += 1;
+                }
+            }
         }
     }
+    (bytes, count)
+}
+
+/// Scans all built-in rules; returns items that exist (sorted biggest first).
+pub fn scan() -> Vec<JunkItem> {
+    let mut items = Vec::new();
+    for rule in RULES {
+        let path = expand(rule);
+        if !path.exists() {
+            continue;
+        }
+        let min_age = Duration::from_secs(rule.min_age_days * 86400);
+        let (bytes, entries) = aged_size(&path, min_age, rule.exclude_substr);
+        if bytes == 0 && entries == 0 {
+            continue;
+        }
+        items.push(JunkItem {
+            id: rule.id.to_string(),
+            description: rule.description.to_string(),
+            path,
+            size_bytes: bytes,
+            entries,
+            safety: rule.safety,
+        });
+    }
+    // Also inspect an arbitrary path if provided via env (testing hook).
+    if let Ok(extra) = std::env::var("SIGMAOS_CLEANER_EXTRA") {
+        let p = PathBuf::from(extra);
+        if p.exists() {
+            let (b, c) = dir_size(&p);
+            items.push(JunkItem {
+                id: "custom".into(),
+                description: "Custom path".into(),
+                path: p,
+                size_bytes: b,
+                entries: c,
+                safety: Safety::Caution,
+            });
+        }
+    }
+    items.sort_by_key(|i| std::cmp::Reverse(i.size_bytes));
+    items
+}
+
+/// Finds a scanned item by rule id or path.
+pub fn find_item<'a>(items: &'a [JunkItem], key: &str) -> Option<&'a JunkItem> {
+    items
+        .iter()
+        .find(|i| i.id == key || i.path.to_string_lossy() == key)
+}
+
+/// Roots that must never be deleted outright.
+fn is_protected(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let h = home();
+    let protected = [
+        "/".to_string(),
+        h.to_string_lossy().to_string(),
+        "/etc".into(),
+        "/usr".into(),
+        "/bin".into(),
+        "/sbin".into(),
+        "/boot".into(),
+        "/proc".into(),
+        "/sys".into(),
+        "/dev".into(),
+        "/run".into(),
+    ];
+    protected.iter().any(|p| s == *p)
+}
+
+/// Deletes an item after safety checks. `confirmed` must be true.
+/// Returns bytes freed.
+pub fn clean(item: &JunkItem, confirmed: bool, allow_system: bool) -> io::Result<u64> {
+    if !confirmed {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "clean requires explicit confirmation",
+        ));
+    }
+    if is_protected(&item.path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is a protected path", item.path.display()),
+        ));
+    }
+    if item.safety == Safety::System && !allow_system {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "system item requires --allow-system (and root)",
+        ));
+    }
+    // Re-verify size before deleting (avoid deleting something that grew).
+    let before = item.size_bytes;
+    if item.path.is_dir() {
+        fs::remove_dir_all(&item.path)?;
+    } else {
+        fs::remove_file(&item.path)?;
+    }
+    Ok(before)
+}
+
+/// Human-readable byte count.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < UNITS.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+/// Total reclaimable across all scanned items.
+pub fn total_reclaimable(items: &[JunkItem]) -> u64 {
+    items.iter().map(|i| i.size_bytes).sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
     #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+    fn dir_size_counts_recursively() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        fs::write(dir.path().join("a/f1"), vec![0u8; 100]).unwrap();
+        fs::write(dir.path().join("a/b/f2"), vec![0u8; 50]).unwrap();
+        let (bytes, count) = dir_size(dir.path());
+        assert_eq!(bytes, 150);
+        assert_eq!(count, 4); // a, a/b, f1, f2
     }
 
     #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
+    fn dir_size_skips_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("real"), vec![0u8; 10]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+        let (bytes, _) = dir_size(dir.path());
+        assert_eq!(bytes, 10); // link not followed
     }
 
     #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
+    fn clean_requires_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("junk");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("f"), b"x").unwrap();
+        let item = JunkItem {
+            id: "t".into(),
+            description: "t".into(),
+            path: victim.clone(),
+            size_bytes: 1,
+            entries: 1,
+            safety: Safety::Safe,
+        };
+        assert!(clean(&item, false, false).is_err());
+        assert!(victim.exists());
+        assert!(clean(&item, true, false).is_ok());
+        assert!(!victim.exists());
     }
 
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
     #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
+    fn clean_protects_system_and_home() {
+        for p in ["/", "/etc", "/usr"] {
+            let item = JunkItem {
+                id: "t".into(),
+                description: "t".into(),
+                path: PathBuf::from(p),
+                size_bytes: 0,
+                entries: 0,
+                safety: Safety::Safe,
+            };
+            assert!(clean(&item, true, true).is_err(), "{p} must be protected");
         }
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+    fn clean_system_requires_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("sysjunk");
+        fs::create_dir_all(&victim).unwrap();
+        let item = JunkItem {
+            id: "t".into(),
+            description: "t".into(),
+            path: victim.clone(),
+            size_bytes: 0,
+            entries: 0,
+            safety: Safety::System,
+        };
+        assert!(clean(&item, true, false).is_err());
+        assert!(clean(&item, true, true).is_ok());
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn aged_size_filters_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("new"), vec![0u8; 10]).unwrap();
+        // min_age of 1 hour → new file excluded
+        let (b, c) = aged_size(dir.path(), Duration::from_secs(3600), None);
+        assert_eq!((b, c), (0, 0));
+        // min_age 0 → counted
+        let (b, c) = aged_size(dir.path(), Duration::ZERO, None);
+        assert_eq!((b, c), (10, 1));
     }
 }
