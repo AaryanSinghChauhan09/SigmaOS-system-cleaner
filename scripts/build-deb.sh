@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: System cleaner — junk/cache scanner with size reporting and safe deletion
- System cleaner — junk/cache scanner with size reporting and safe deletion
+ SigmaOS component: System cleaner — junk/cache scanner with size reporting and safe deletion
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
