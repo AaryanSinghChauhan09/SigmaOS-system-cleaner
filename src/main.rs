@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! sigmaos-system-cleaner — junk/cache scanner + safe cleaner CLI.
 //!
 //! commands:

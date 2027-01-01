@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! System cleaner for SigmaOS — junk/cache scanner with size reporting and
 //! safe, confirmed deletion.
 //!
