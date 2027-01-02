@@ -1,6 +1,7 @@
 ## SigmaOS-system-cleaner
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-system-cleaner — Development Plan
 - [system-cleaner_Wiki](system-cleaner_Wiki.md) — SigmaOS-system-cleaner Component Wiki
 
 ## Fleet
